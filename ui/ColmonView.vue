@@ -21,6 +21,9 @@ const refreshIntervalDirty = ref(false)
 const refreshIntervalSaving = ref(false)
 const refreshIntervalMessage = ref('')
 const refreshIntervalMessageTone = ref('success')
+const authActionBusy = ref(false)
+const authMessage = ref('')
+const authMessageTone = ref('success')
 let colmonStatusTimer = null
 
 async function loadColmonStatus() {
@@ -87,6 +90,62 @@ function formatUpdatedAt(value) {
   return value.replace('T', ' ').replace(/([+-]\d\d:\d\d|Z)$/, '')
 }
 
+async function runGeminiAuthAction(action, successMessage) {
+  authActionBusy.value = true
+  authMessage.value = ''
+  try {
+    const nextStatus = await props.requestBackend(`/api/plugins/colmon/actions/${action}`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+    colmonStatus.value = nextStatus
+    authMessageTone.value = 'success'
+    authMessage.value = successMessage
+  } catch (error) {
+    authMessageTone.value = 'error'
+    authMessage.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    authActionBusy.value = false
+  }
+}
+
+function geminiAuthStatusLabel(auth) {
+  if (auth?.login_in_progress) return '等待授权'
+  if (auth?.signed_in) return '已登录'
+  if (auth?.source === 'local_rpc') return '本地同步'
+  return '未登录'
+}
+
+function geminiAuthStatusClass(auth) {
+  if (auth?.login_in_progress) return 'is-waiting'
+  if (auth?.signed_in || auth?.source === 'local_rpc') return 'is-ready'
+  return 'is-stopped'
+}
+
+async function copyAuthUrl() {
+  const url = colmonStatus.value?.gemini_auth?.auth_url
+  if (!url) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url)
+    } else {
+      const input = document.createElement('textarea')
+      input.value = url
+      input.style.position = 'fixed'
+      input.style.opacity = '0'
+      document.body.appendChild(input)
+      input.select()
+      document.execCommand('copy')
+      document.body.removeChild(input)
+    }
+    authMessageTone.value = 'success'
+    authMessage.value = '登录链接已复制到剪贴板'
+  } catch (error) {
+    authMessageTone.value = 'error'
+    authMessage.value = error instanceof Error ? `复制失败：${error.message}` : '复制失败'
+  }
+}
+
 onMounted(async () => {
   await loadColmonStatus()
   colmonStatusTimer = window.setInterval(loadColmonStatus, 2000)
@@ -104,8 +163,7 @@ onBeforeUnmount(() => {
     <div class="colmon-overview">
       <div>
         <p class="eyebrow">TASKBAR MONITOR</p>
-        <h3>三个任务栏窗口</h3>
-        <p>Colpilot 直接管理三个任务栏窗口，插件运行在 Colpilot 后端中。</p>
+        <h3>任务栏窗口</h3>
       </div>
       <span
         class="colmon-runtime-pill"
@@ -133,10 +191,106 @@ onBeforeUnmount(() => {
       </article>
     </div>
 
+    <section v-if="colmonStatus?.gemini_auth" class="colmon-auth">
+      <div class="colmon-auth-info">
+        <div class="colmon-auth-heading">
+          <label>Gemini Google 账号</label>
+          <strong :class="geminiAuthStatusClass(colmonStatus.gemini_auth)">
+            {{ geminiAuthStatusLabel(colmonStatus.gemini_auth) }}
+          </strong>
+        </div>
+        <span v-if="colmonStatus.gemini_auth.login_in_progress">
+          已在浏览器打开 Google 授权页面，请完成登录授权，或点击“复制链接”手动打开
+        </span>
+        <span v-else-if="colmonStatus.gemini_auth.signed_in">
+          当前账号：{{ colmonStatus.gemini_auth.email }}
+        </span>
+        <span v-else-if="colmonStatus.gemini_auth.source === 'local_rpc'">
+          未登录独立账号，当前通过本机运行中的 Antigravity 读取额度{{
+            colmonStatus.gemini_auth.local_email ? `（${colmonStatus.gemini_auth.local_email}）` : ''
+          }}
+        </span>
+        <span v-else>
+          未登录时将自动尝试读取本机运行中的 Antigravity 额度，也可登录 Google 账号独立监控
+        </span>
+      </div>
+
+      <div class="colmon-auth-actions">
+        <template v-if="colmonStatus.gemini_auth.login_in_progress">
+          <button
+            v-if="colmonStatus.gemini_auth.auth_url"
+            type="button"
+            class="is-secondary"
+            @click="copyAuthUrl"
+          >
+            复制链接
+          </button>
+          <button
+            type="button"
+            class="is-secondary"
+            :disabled="authActionBusy"
+            @click="runGeminiAuthAction('gemini-cancel-login', '已取消登录')"
+          >
+            取消登录
+          </button>
+        </template>
+        <template v-else-if="colmonStatus.gemini_auth.signed_in">
+          <button
+            type="button"
+            class="is-secondary"
+            :disabled="authActionBusy"
+            @click="runGeminiAuthAction('gemini-refresh', '已触发 Gemini 额度刷新')"
+          >
+            立即刷新
+          </button>
+          <button
+            type="button"
+            class="is-secondary"
+            :disabled="authActionBusy"
+            @click="runGeminiAuthAction('gemini-login', '已在浏览器打开重新授权页面')"
+          >
+            切换账号
+          </button>
+          <button
+            type="button"
+            class="is-danger"
+            :disabled="authActionBusy"
+            @click="runGeminiAuthAction('gemini-logout', '已退出 Google 账号')"
+          >
+            退出登录
+          </button>
+        </template>
+        <template v-else>
+          <button
+            type="button"
+            :disabled="authActionBusy"
+            @click="runGeminiAuthAction('gemini-login', '已在浏览器打开 Google 登录页面')"
+          >
+            {{ authActionBusy ? '打开中' : '登录 Google' }}
+          </button>
+        </template>
+      </div>
+    </section>
+
+    <div
+      v-if="colmonStatus?.gemini_auth?.error"
+      class="colmon-message is-error"
+    >
+      {{ colmonStatus.gemini_auth.error }}
+    </div>
+
+    <div
+      v-else-if="authMessage"
+      class="colmon-message"
+      :class="`is-${authMessageTone}`"
+    >
+      {{ authMessage }}
+    </div>
+
     <form class="colmon-settings" @submit.prevent="saveRefreshInterval">
       <div>
         <label for="colmon-refresh-interval">信息更新频率</label>
-        <span>三个任务栏窗口使用相同的更新间隔</span>
+        <span>所有任务栏窗口使用相同的更新间隔</span>
       </div>
       <div class="colmon-settings-control">
         <input

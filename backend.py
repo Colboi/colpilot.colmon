@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from . import PLUGIN_ID
+from .gemini_quota import GeminiOAuthManager
 from .native_host import TaskbarWindowController, WINDOW_DEFINITIONS
 
 
@@ -33,6 +34,10 @@ class ColmonPlugin:
         self.artifact_directory = self.data_root / 'artifacts'
         self.controller: TaskbarWindowController | None = None
         self.lock = threading.RLock()
+        self.gemini_auth = GeminiOAuthManager(
+            self.data_root / 'gemini-oauth.json',
+            on_auth_changed=self._trigger_gemini_refresh,
+        )
 
     def start(self) -> None:
         with self.lock:
@@ -40,6 +45,7 @@ class ColmonPlugin:
 
     def stop(self) -> None:
         with self.lock:
+            self.gemini_auth.cancel_login()
             self._stop_locked()
 
     def runtime_status(self) -> dict[str, object]:
@@ -105,8 +111,36 @@ class ColmonPlugin:
             'minimum_refresh_interval_seconds': MIN_REFRESH_INTERVAL_SECONDS,
             'maximum_refresh_interval_seconds': MAX_REFRESH_INTERVAL_SECONDS,
             'process_id': process_id,
+            'gemini_auth': self.gemini_auth.status(),
             'updated_at': datetime.now().astimezone().isoformat(timespec='seconds'),
         }
+
+    def perform_action(
+        self,
+        action: str,
+        payload: dict[str, object],
+        enabled: bool,
+    ) -> dict[str, object]:
+        del payload
+        if action == 'gemini-login':
+            self.gemini_auth.start_login()
+            return self.status(enabled)
+        if action == 'gemini-cancel-login':
+            self.gemini_auth.cancel_login()
+            return self.status(enabled)
+        if action == 'gemini-logout':
+            self.gemini_auth.logout()
+            return self.status(enabled)
+        if action == 'gemini-refresh':
+            self._trigger_gemini_refresh()
+            return self.status(enabled)
+        raise ValueError(f'unsupported action: {action}')
+
+    def _trigger_gemini_refresh(self) -> None:
+        with self.lock:
+            controller = self.controller
+        if controller is not None:
+            controller.trigger_gemini_refresh()
 
     def _start_locked(self) -> None:
         if self.controller is not None:
@@ -119,6 +153,7 @@ class ColmonPlugin:
             artifact_directory=self.artifact_directory,
             refresh_interval_seconds=settings['refresh_interval_seconds'],
             process_registry=self.process_registry,
+            gemini_auth=self.gemini_auth,
         )
         controller.start()
         self.controller = controller

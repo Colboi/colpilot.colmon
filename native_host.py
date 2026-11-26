@@ -10,16 +10,32 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from .gemini_quota import GEMINI_QUOTA_WINDOWS, GeminiOAuthManager, GeminiQuotaReader
 from .taskbar import (
     CodexQuotaReader,
     FIVE_HOUR_WINDOW_MINUTES,
     MetricReading,
     TokenTodayReader,
     WEEKLY_WINDOW_MINUTES,
-    WINDOW_DEFINITIONS,
+    WINDOW_DEFINITIONS as CODEX_WINDOW_DEFINITIONS,
 )
 
 
+WINDOW_DEFINITIONS = (
+    *CODEX_WINDOW_DEFINITIONS,
+    {
+        'id': 'gemini-weekly',
+        'state_file': 'gemini-weekly.state.json',
+        'title': 'Gemini weekly',
+        'kind': 'quota',
+    },
+    {
+        'id': 'gemini-five-hour',
+        'state_file': 'gemini-five-hour.state.json',
+        'title': 'Gemini 5h limit',
+        'kind': 'quota',
+    },
+)
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
 logger = logging.getLogger(__name__)
@@ -68,6 +84,10 @@ class ManagedTaskbarWindow:
             self.status = 'error'
             self.detail = detail
             self.updated_at = datetime.now().astimezone().isoformat(timespec='seconds')
+            if self.definition['id'] in GEMINI_QUOTA_WINDOWS:
+                self.value = '--'
+                self.display = {}
+                self.source_text = ''
         self.controller.write_window_state(self)
         self.controller.send_window_state(self)
 
@@ -79,13 +99,16 @@ class TaskbarWindowController:
         artifact_directory: Path,
         refresh_interval_seconds: int,
         process_registry: Any,
+        gemini_auth: GeminiOAuthManager | None = None,
     ) -> None:
         self.plugin_root = plugin_root
         self.artifact_directory = artifact_directory
         self.refresh_interval_seconds = refresh_interval_seconds
         self.process_registry = process_registry
+        self.gemini_auth = gemini_auth or GeminiOAuthManager(plugin_root / 'data' / 'gemini-oauth.json')
         self.owner_prefix = 'colmon:'
         self.stop_event = threading.Event()
+        self.gemini_refresh_event = threading.Event()
         self.state_lock = threading.RLock()
         self.state_file_lock = threading.RLock()
         self.command_lock = threading.RLock()
@@ -96,6 +119,7 @@ class TaskbarWindowController:
         self.helper_stdout_thread: threading.Thread | None = None
         self.helper_stderr_thread: threading.Thread | None = None
         self.poll_thread: threading.Thread | None = None
+        self.gemini_poll_thread: threading.Thread | None = None
         self.monitor_thread: threading.Thread | None = None
         self.last_host_message = time.monotonic()
         self.windows: dict[str, ManagedTaskbarWindow] = {}
@@ -181,6 +205,8 @@ class TaskbarWindowController:
             name='colmon-taskbar-poll',
         )
         self.poll_thread.start()
+        self.gemini_poll_thread = threading.Thread(target=self._run_gemini_poll, name='colmon-gemini-poll')
+        self.gemini_poll_thread.start()
         self.monitor_thread = threading.Thread(target=self._monitor_host, name='colmon-host-monitor')
         self.monitor_thread.start()
         logger.info('窗口宿主已就绪 pid=%s', process.pid)
@@ -188,10 +214,12 @@ class TaskbarWindowController:
     def stop(self) -> None:
         logger.info('开始关闭窗口宿主 pid=%s', self.helper_pid)
         self.stop_event.set()
+        self.gemini_refresh_event.set()
         self.process_registry.stop_owner('colmon:codex-app-server', timeout_seconds=2.0)
         with self.state_lock:
             process = self.helper_process
             poll_thread = self.poll_thread
+            gemini_poll_thread = self.gemini_poll_thread
             stdout_thread = self.helper_stdout_thread
             stderr_thread = self.helper_stderr_thread
 
@@ -208,7 +236,7 @@ class TaskbarWindowController:
 
         current_thread = threading.current_thread()
         join_deadline = time.monotonic() + 2.0
-        for thread in (poll_thread, stdout_thread, stderr_thread, self.monitor_thread):
+        for thread in (poll_thread, gemini_poll_thread, stdout_thread, stderr_thread, self.monitor_thread):
             if thread is not None and thread is not current_thread:
                 thread.join(timeout=max(0.0, join_deadline - time.monotonic()))
 
@@ -217,6 +245,7 @@ class TaskbarWindowController:
             self.helper_stdout_thread = None
             self.helper_stderr_thread = None
             self.poll_thread = None
+            self.gemini_poll_thread = None
             self.helper_ready = False
 
         for window in self.windows.values():
@@ -273,7 +302,7 @@ class TaskbarWindowController:
                 }
             return {
                 'status': 'running',
-                'detail': 'Colpilot 插件正在管理三个任务栏窗口',
+                'detail': f'Colpilot 插件正在管理 {len(self.windows)} 个任务栏窗口',
                 'exit_code': None,
             }
         return {'status': 'stopped', 'detail': '任务栏窗口已经停止', 'exit_code': None}
@@ -474,6 +503,35 @@ class TaskbarWindowController:
             self._read_window('codex-tokens-today', token_reader.read)
             logger.info('配额与用量查询完成 elapsed_ms=%.1f', (time.monotonic() - started_at) * 1000)
             next_poll = started_at + self.refresh_interval_seconds
+
+    def trigger_gemini_refresh(self) -> None:
+        self.gemini_refresh_event.set()
+
+    def _run_gemini_poll(self) -> None:
+        quota_reader = GeminiQuotaReader(self.gemini_auth, self.stop_event)
+        while not self.stop_event.is_set():
+            self.gemini_refresh_event.clear()
+            started_at = time.monotonic()
+            self._read_gemini_windows(quota_reader)
+            deadline = started_at + self.refresh_interval_seconds
+            while not self.stop_event.is_set() and not self.gemini_refresh_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.gemini_refresh_event.wait(timeout=min(0.5, remaining))
+
+    def _read_gemini_windows(self, quota_reader: GeminiQuotaReader) -> None:
+        if self.stop_event.is_set():
+            return
+        try:
+            buckets = quota_reader.read_buckets()
+        except Exception as error:
+            for window_id in GEMINI_QUOTA_WINDOWS:
+                self._set_window_error(window_id, error)
+            return
+
+        for window_id in GEMINI_QUOTA_WINDOWS:
+            self._read_window(window_id, lambda window_id=window_id: quota_reader.reading_for(buckets, window_id))
 
     def _read_quota_windows(self, quota_reader: CodexQuotaReader) -> None:
         window_targets = {

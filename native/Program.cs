@@ -152,12 +152,16 @@ internal sealed class TaskbarApplicationContext : ApplicationContext
     public TaskbarApplicationContext(HostReporter reporter)
     {
         _reporter = reporter;
-        _forms =
+        (string Id, bool Quota)[] windows =
         [
-            new TaskbarMetricForm("codex-weekly", 0, true, reporter),
-            new TaskbarMetricForm("codex-five-hour", 1, true, reporter),
-            new TaskbarMetricForm("codex-tokens-today", 2, false, reporter)
+            ("codex-weekly", true),
+            ("codex-five-hour", true),
+            ("gemini-weekly", true),
+            ("gemini-five-hour", true),
+            ("codex-tokens-today", false)
         ];
+        _forms = windows.Select((window, index) =>
+            new TaskbarMetricForm(window.Id, index, windows.Length, window.Quota, reporter)).ToArray();
         foreach (var form in _forms)
         {
             form.FormClosed += (_, arguments) =>
@@ -276,6 +280,7 @@ internal sealed class TaskbarMetricForm : Form
 
     private readonly HostReporter _reporter;
     private readonly int _slotIndex;
+    private readonly int _slotCount;
     private readonly bool _quota;
     private readonly TaskbarDisplayControl _view;
     private readonly System.Windows.Forms.Timer _recoveryTimer;
@@ -284,10 +289,11 @@ internal sealed class TaskbarMetricForm : Form
     private nint _notifyArea;
     private bool _attached;
 
-    public TaskbarMetricForm(string windowId, int slotIndex, bool quota, HostReporter reporter)
+    public TaskbarMetricForm(string windowId, int slotIndex, int slotCount, bool quota, HostReporter reporter)
     {
         WindowId = windowId;
         _slotIndex = slotIndex;
+        _slotCount = slotCount;
         _quota = quota;
         _reporter = reporter;
         _view = new TaskbarDisplayControl(quota)
@@ -388,16 +394,17 @@ internal sealed class TaskbarMetricForm : Form
             ? taskbarRect.Right - (int)Math.Round(110 * scale)
             : notifyRect.Left;
         var gap = Math.Max(2, (int)Math.Round(WindowGap * scale));
+        var groupWidth = _slotCount * width + (_slotCount - 1) * gap;
         operation.Stage = $"ExternalWindows:{WindowId}";
         var occupied = TaskbarPlacement.ExternalWindows(_taskbar, Handle, taskbarRect);
-        var anchorX = TaskbarPlacement.FindAvailableX(
+        var groupLeft = TaskbarPlacement.FindAvailableX(
             taskbarRect.Left,
             taskbarRect.Width,
             notifyLeft,
-            width,
+            groupWidth,
             gap,
             occupied.Select(window => window.Rectangle));
-        var x = Math.Clamp(anchorX - _slotIndex * (width + gap), 0, Math.Max(0, taskbarRect.Width - width));
+        var x = groupLeft + (_slotCount - 1 - _slotIndex) * (width + gap);
         var y = Math.Clamp((taskbarRect.Height - height) / 2, 0, Math.Max(0, taskbarRect.Height - height));
         operation.Stage = $"MoveWindow:{WindowId}";
         if (!NativeMethods.MoveWindow(Handle, x, y, width, height, true))

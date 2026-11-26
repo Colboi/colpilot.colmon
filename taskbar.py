@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 
@@ -1082,54 +1083,73 @@ class CodexQuotaReader:
             process_arguments = [executable, '/d', '/s', '/c', f'"{command}" {command_line}']
         else:
             process_arguments = [command, *arguments]
-        process = subprocess.Popen(
-            process_arguments,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
-        )
-        self.process_registry.register('colmon:codex-app-server', process)
-        output_queue: queue.Queue[str | None] = queue.Queue()
-        stdout_thread = threading.Thread(
-            target=self._read_output,
-            args=(process.stdout, output_queue),
-            daemon=True,
-        )
-        stderr_thread = threading.Thread(
-            target=self._drain_output,
-            args=(process.stderr,),
-            daemon=True,
-        )
-        stdout_thread.start()
-        stderr_thread.start()
-        try:
-            self._send(process, {'id': 1, 'method': 'initialize', 'params': {
-                'clientInfo': {'name': 'colpilot-colmon', 'title': 'Colpilot', 'version': '0.1.0'},
-            }})
-            self._read_response(output_queue, 1)
-            self._send(process, {'method': 'initialized', 'params': {}})
-            self._send(process, {'id': 2, 'method': 'account/rateLimits/read'})
-            result = self._read_response(output_queue, 2)
+        codex_home = os.environ.get('CODEX_HOME', '').strip()
+        source_home = Path(codex_home).expanduser() if codex_home else Path.home() / '.codex'
+        auth_file = source_home / 'auth.json'
+        # 使用仅包含 auth.json 的隔离 CODEX_HOME，避免 app-server 每次启动都执行 git ls-remote 同步插件。
+        with TemporaryDirectory(prefix='colmon-codex-home-') as isolated_home:
+            process_env: dict[str, str] | None = None
+            process_cwd: str | None = None
+            if auth_file.is_file():
+                shutil.copy2(auth_file, Path(isolated_home) / 'auth.json')
+                process_env = {**os.environ, 'CODEX_HOME': isolated_home}
+                process_cwd = isolated_home
+            startupinfo = None
+            if os.name == 'nt':
+                startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = subprocess.SW_HIDE
+            process = subprocess.Popen(
+                process_arguments,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                env=process_env,
+                cwd=process_cwd,
+                startupinfo=startupinfo,
+                creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            )
+            self.process_registry.register('colmon:codex-app-server', process)
+            output_queue: queue.Queue[str | None] = queue.Queue()
+            stdout_thread = threading.Thread(
+                target=self._read_output,
+                args=(process.stdout, output_queue),
+                daemon=True,
+            )
+            stderr_thread = threading.Thread(
+                target=self._drain_output,
+                args=(process.stderr,),
+                daemon=True,
+            )
+            stdout_thread.start()
+            stderr_thread.start()
             try:
-                self._parse_quota(result, WEEKLY_WINDOW_MINUTES)
-            except ValueError:
-                self._send(process, {'id': 3, 'method': 'account/read', 'params': {}})
-                account_result = self._read_response(output_queue, 3)
-                if not self._should_retry_empty_quota(result, account_result):
-                    raise
-                if self.stop_event.wait(0.3):
-                    raise RuntimeError('Colpilot 正在停止')
-                self._send(process, {'id': 4, 'method': 'account/rateLimits/read'})
-                result = self._read_response(output_queue, 4)
-            return result
-        finally:
-            self.process_registry.stop_process(process)
-            stdout_thread.join(timeout=1)
-            stderr_thread.join(timeout=1)
+                self._send(process, {'id': 1, 'method': 'initialize', 'params': {
+                    'clientInfo': {'name': 'colpilot-colmon', 'title': 'Colpilot', 'version': '0.1.0'},
+                }})
+                self._read_response(output_queue, 1)
+                self._send(process, {'method': 'initialized', 'params': {}})
+                self._send(process, {'id': 2, 'method': 'account/rateLimits/read'})
+                result = self._read_response(output_queue, 2)
+                try:
+                    self._parse_quota(result, WEEKLY_WINDOW_MINUTES)
+                except ValueError:
+                    self._send(process, {'id': 3, 'method': 'account/read', 'params': {}})
+                    account_result = self._read_response(output_queue, 3)
+                    if not self._should_retry_empty_quota(result, account_result):
+                        raise
+                    if self.stop_event.wait(0.3):
+                        raise RuntimeError('Colpilot 正在停止')
+                    self._send(process, {'id': 4, 'method': 'account/rateLimits/read'})
+                    result = self._read_response(output_queue, 4)
+                return result
+            finally:
+                self.process_registry.stop_process(process)
+                stdout_thread.join(timeout=1)
+                stderr_thread.join(timeout=1)
 
     def _read_response(self, output_queue: queue.Queue[str | None], response_id: int) -> dict[str, object]:
         deadline = time.monotonic() + CODEX_QUERY_TIMEOUT_SECONDS
@@ -1316,47 +1336,53 @@ class CodexQuotaReader:
 
     @staticmethod
     def _to_metric_reading(reading: dict[str, object], target_window_minutes: int) -> MetricReading:
-        remaining = float(reading['remaining'])
-        reset_at = str(reading.get('reset_at') or '')
-        reset_text = CodexQuotaReader._format_reset(reset_at)
-        window_text = '5 小时' if target_window_minutes == FIVE_HOUR_WINDOW_MINUTES else '7 天'
-        return MetricReading(
-            value=f'{remaining:.3g}%',
-            detail=f'剩余时间：{reset_text}' if reset_text != '--' else f'{window_text}窗口暂时没有重置时间',
-            display={
-                'percentageText': f'{remaining:.3g}%',
-                'resetRemainingText': reset_text,
-                'resetAt': reset_at,
-                'windowDurationMinutes': target_window_minutes,
-            },
-            source_text=f'{remaining:.3g}%',
+        return quota_metric_reading(
+            float(reading['remaining']),
+            str(reading.get('reset_at') or ''),
+            target_window_minutes,
         )
 
-    @staticmethod
-    def _format_reset(value: str) -> str:
-        if not value or value.lower() == 'null':
-            return '--'
-        timestamp: datetime | None = None
+
+def quota_metric_reading(remaining: float, reset_at: str, window_minutes: int) -> MetricReading:
+    percentage = f'{remaining:.3g}%'
+    reset_text = _format_quota_reset(reset_at)
+    window_text = '5 小时' if window_minutes == FIVE_HOUR_WINDOW_MINUTES else '7 天'
+    return MetricReading(
+        value=percentage,
+        detail=f'剩余时间：{reset_text}' if reset_text != '--' else f'{window_text}窗口暂时没有重置时间',
+        display={
+            'percentageText': percentage,
+            'resetRemainingText': reset_text,
+            'resetAt': reset_at,
+            'windowDurationMinutes': window_minutes,
+        },
+        source_text=percentage,
+    )
+
+
+def _format_quota_reset(value: str) -> str:
+    if not value or value.lower() == 'null':
+        return '--'
+    try:
+        numeric = int(value)
+        timestamp = datetime.fromtimestamp(
+            numeric / 1000 if numeric >= 1_000_000_000_000 else numeric,
+            tz=timezone.utc,
+        ).astimezone()
+    except ValueError:
         try:
-            numeric = int(value)
-            timestamp = datetime.fromtimestamp(
-                numeric / 1000 if numeric >= 1_000_000_000_000 else numeric,
-                tz=timezone.utc,
-            ).astimezone()
+            timestamp = datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone()
         except ValueError:
-            try:
-                timestamp = datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone()
-            except ValueError:
-                return '--'
-        seconds = max(0, int((timestamp - datetime.now().astimezone()).total_seconds() + 59) // 60 * 60)
-        total_minutes = max(1, (seconds + 59) // 60)
-        days, remainder = divmod(total_minutes, 24 * 60)
-        hours, minutes = divmod(remainder, 60)
-        if days:
-            return f'{days}d {hours}h' if hours else f'{days}d'
-        if hours:
-            return f'{hours}h {minutes}m' if minutes else f'{hours}h'
-        return f'{minutes}m'
+            return '--'
+    seconds = max(0, int((timestamp - datetime.now().astimezone()).total_seconds() + 59) // 60 * 60)
+    total_minutes = max(1, (seconds + 59) // 60)
+    days, remainder = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(remainder, 60)
+    if days:
+        return f'{days}d {hours}h' if hours else f'{days}d'
+    if hours:
+        return f'{hours}h {minutes}m' if minutes else f'{hours}h'
+    return f'{minutes}m'
 
 
 class TokenTodayReader:

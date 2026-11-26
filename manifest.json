@@ -1,7 +1,7 @@
 {
   "id": "colmon",
   "name": "持续监控",
-  "description": "管理 Codex weekly、5h limit 和 Tokens today 三个任务栏窗口。",
+  "description": "在任务栏显示 Codex 与 Gemini 的每周及 5 小时剩余额度，以及 Codex 当日 Token 用量。",
   "icon": null,
   "category": "持续监控",
   "color": "#8b5cf6",
