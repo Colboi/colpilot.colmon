@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from .gemini_quota import GEMINI_QUOTA_WINDOWS, GeminiOAuthManager, GeminiQuotaReader
+from .gemini_quota import GEMINI_QUOTA_WINDOWS, GeminiAuthError, GeminiOAuthManager, GeminiQuotaReader
 from .taskbar import (
     CodexQuotaReader,
     FIVE_HOUR_WINDOW_MINUTES,
@@ -35,6 +35,13 @@ WINDOW_DEFINITIONS = (
         'title': 'Gemini 5h limit',
         'kind': 'quota',
     },
+)
+DEFAULT_WINDOW_ORDER = (
+    'codex-tokens-today',
+    'gemini-five-hour',
+    'gemini-weekly',
+    'codex-five-hour',
+    'codex-weekly',
 )
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
@@ -78,13 +85,13 @@ class ManagedTaskbarWindow:
         self.controller.write_window_state(self)
         self.controller.send_window_state(self)
 
-    def set_error(self, detail: str) -> None:
+    def set_error(self, detail: str, *, clear_display: bool = False) -> None:
         logger.error('窗口数据错误 window=%s detail=%s', self.definition['id'], detail)
         with self.lock:
             self.status = 'error'
             self.detail = detail
             self.updated_at = datetime.now().astimezone().isoformat(timespec='seconds')
-            if self.definition['id'] in GEMINI_QUOTA_WINDOWS:
+            if clear_display:
                 self.value = '--'
                 self.display = {}
                 self.source_text = ''
@@ -100,6 +107,8 @@ class TaskbarWindowController:
         refresh_interval_seconds: int,
         process_registry: Any,
         gemini_auth: GeminiOAuthManager | None = None,
+        window_order: list[str] | None = None,
+        hidden_windows: list[str] | None = None,
     ) -> None:
         self.plugin_root = plugin_root
         self.artifact_directory = artifact_directory
@@ -124,10 +133,23 @@ class TaskbarWindowController:
         self.last_host_message = time.monotonic()
         self.windows: dict[str, ManagedTaskbarWindow] = {}
         self.last_error: str | None = None
+        self.window_order: list[str] = list(window_order or DEFAULT_WINDOW_ORDER)
+        self.hidden_windows: set[str] = set(hidden_windows or ())
 
         for definition in WINDOW_DEFINITIONS:
             state_path = self.artifact_directory / definition['state_file']
             self.windows[definition['id']] = ManagedTaskbarWindow(self, definition, state_path)
+
+    def update_layout(self, window_order: list[str], hidden_windows: list[str]) -> None:
+        with self.state_lock:
+            self.window_order = list(window_order)
+            self.hidden_windows = set(hidden_windows)
+            payload = {
+                'type': 'layout',
+                'order': list(self.window_order),
+                'hidden': sorted(self.hidden_windows),
+            }
+        self._send_command(payload)
 
     @property
     def helper_pid(self) -> int | None:
@@ -162,6 +184,13 @@ class TaskbarWindowController:
             env={
                 **os.environ,
                 'COLMON_LOG_DIRECTORY': str((self.plugin_root / 'data' / 'logs').resolve()),
+                'COLMON_WINDOW_LAYOUT': json.dumps(
+                    {
+                        'order': list(self.window_order),
+                        'hidden': sorted(self.hidden_windows),
+                    },
+                    ensure_ascii=False,
+                ),
                 'DOTNET_BUNDLE_EXTRACT_BASE_DIR': str(
                     (self.artifact_directory / 'native-runtime').resolve()
                 ),
@@ -289,9 +318,16 @@ class TaskbarWindowController:
                     'detail': f'窗口宿主超过 {int(message_age)} 秒没有发送状态',
                     'exit_code': None,
                 }
+            with self.state_lock:
+                hidden = set(self.hidden_windows)
+            visible_windows = [
+                window
+                for window_id, window in self.windows.items()
+                if window_id not in hidden
+            ]
             invalid_windows = [
                 window.definition['id']
-                for window in self.windows.values()
+                for window in visible_windows
                 if not window.attached or not window.visible
             ]
             if invalid_windows:
@@ -302,7 +338,7 @@ class TaskbarWindowController:
                 }
             return {
                 'status': 'running',
-                'detail': f'Colpilot 插件正在管理 {len(self.windows)} 个任务栏窗口',
+                'detail': f'Colpilot 插件正在任务栏显示 {len(visible_windows)}/{len(self.windows)} 个监控窗口',
                 'exit_code': None,
             }
         return {'status': 'stopped', 'detail': '任务栏窗口已经停止', 'exit_code': None}
@@ -429,6 +465,10 @@ class TaskbarWindowController:
             with self.state_lock:
                 self.helper_ready = True
                 self.ready_event.set()
+                if all(window_id in self.hidden_windows for window_id in self.windows):
+                    self.windows_ready_event.set()
+            return
+        if message_type == 'heartbeat':
             return
         if message_type == 'window':
             self._update_window_metadata(message)
@@ -466,7 +506,13 @@ class TaskbarWindowController:
             if previous != (window.attached, window.visible, window.handles):
                 logger.info('任务栏窗口变化 window=%s metadata=%s', window_id, json.dumps(message, ensure_ascii=False))
         self.write_window_state(window)
-        if all(item.attached and item.visible for item in self.windows.values()):
+        with self.state_lock:
+            hidden = set(self.hidden_windows)
+        if all(
+            item.attached and item.visible
+            for item_id, item in self.windows.items()
+            if item_id not in hidden
+        ):
             self.windows_ready_event.set()
 
     def _monitor_host(self) -> None:
@@ -569,7 +615,8 @@ class TaskbarWindowController:
         if window is None or self.stop_event.is_set():
             return
         detail = str(error)
-        window.set_error(detail)
+        clear_display = window_id in GEMINI_QUOTA_WINDOWS and isinstance(error, GeminiAuthError)
+        window.set_error(detail, clear_display=clear_display)
 
     def _helper_command(self) -> list[str]:
         native_root = self.plugin_root / 'native'

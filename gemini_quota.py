@@ -52,6 +52,8 @@ ANTIGRAVITY_CONTROL_PLANE_METADATA = {
 REFRESH_SAFETY_SECONDS = 60.0
 LOGIN_TIMEOUT_SECONDS = 180.0
 HTTP_TIMEOUT_SECONDS = 15.0
+HTTP_RETRY_ATTEMPTS = 3
+HTTP_RETRY_DELAY_SECONDS = 0.6
 LOCAL_RPC_TIMEOUT_SECONDS = 5.0
 LOCAL_RPC_SERVICE = 'exa.language_server_pb.LanguageServerService'
 STILL_ACTIVE = 259
@@ -441,7 +443,7 @@ class GeminiOAuthManager:
         if not refresh_token or not client_id or not client_secret:
             raise GeminiAuthError('Google 登录凭据不完整，请重新登录 Google')
 
-        response = httpx.post(
+        response = self._post_with_retry(
             TOKEN_URL,
             data={
                 'client_id': client_id,
@@ -475,6 +477,38 @@ class GeminiOAuthManager:
         with self._lock:
             self._write_credential_locked(updated)
         return updated
+
+    @staticmethod
+    def _post_with_retry(
+        url: str,
+        *,
+        stop_event: threading.Event | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        last_error: Exception | None = None
+        for attempt in range(1, HTTP_RETRY_ATTEMPTS + 1):
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError('Colpilot 正在停止')
+            try:
+                return httpx.post(url, **kwargs)
+            except httpx.TransportError as error:
+                last_error = error
+                if attempt >= HTTP_RETRY_ATTEMPTS:
+                    break
+                logger.warning(
+                    '请求出现瞬时传输错误，准备重试 (%d/%d): url=%s error=%s',
+                    attempt,
+                    HTTP_RETRY_ATTEMPTS,
+                    url,
+                    error,
+                )
+                if stop_event is not None:
+                    if stop_event.wait(HTTP_RETRY_DELAY_SECONDS * attempt):
+                        raise RuntimeError('Colpilot 正在停止') from error
+                else:
+                    time.sleep(HTTP_RETRY_DELAY_SECONDS * attempt)
+        assert last_error is not None
+        raise last_error
 
     @staticmethod
     def _exchange_code(
@@ -717,8 +751,9 @@ class GeminiQuotaReader:
             'User-Agent': user_agent,
             **(extra_headers or {}),
         }
-        response = httpx.post(
+        response = GeminiOAuthManager._post_with_retry(
             f'{base_url}{endpoint}',
+            stop_event=self.stop_event,
             headers=headers,
             json=body,
             timeout=HTTP_TIMEOUT_SECONDS,

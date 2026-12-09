@@ -68,6 +68,9 @@ internal static class Program
                     case "state":
                         context.ApplyState(root.GetProperty("state").Clone());
                         break;
+                    case "layout":
+                        context.ApplyLayout(root.Clone());
+                        break;
                     case "shutdown":
                         context.RequestShutdown();
                         return;
@@ -144,8 +147,13 @@ internal sealed class HostReporter : IDisposable
 internal sealed class TaskbarApplicationContext : ApplicationContext
 {
     private readonly HostReporter _reporter;
+    private readonly Dictionary<string, TaskbarMetricForm> _formsById;
     private readonly TaskbarMetricForm[] _forms;
+    private readonly Control _invoker;
     private readonly System.Windows.Forms.Timer _readyTimer;
+    private readonly System.Windows.Forms.Timer _heartbeatTimer;
+    private string[] _windowOrder;
+    private HashSet<string> _hiddenWindows;
     private bool _readySent;
     private bool _shutdownRequested;
 
@@ -154,14 +162,27 @@ internal sealed class TaskbarApplicationContext : ApplicationContext
         _reporter = reporter;
         (string Id, bool Quota)[] windows =
         [
-            ("codex-weekly", true),
-            ("codex-five-hour", true),
-            ("gemini-weekly", true),
+            ("codex-tokens-today", false),
             ("gemini-five-hour", true),
-            ("codex-tokens-today", false)
+            ("gemini-weekly", true),
+            ("codex-five-hour", true),
+            ("codex-weekly", true)
         ];
+        _windowOrder = windows.Select(window => window.Id).ToArray();
+        _hiddenWindows = new HashSet<string>(StringComparer.Ordinal);
+        LoadInitialLayoutFromEnvironment(windows.Select(window => window.Id).ToArray());
+
+        _invoker = new Control();
+        _invoker.CreateControl();
+
+        _formsById = new Dictionary<string, TaskbarMetricForm>(StringComparer.Ordinal);
         _forms = windows.Select((window, index) =>
-            new TaskbarMetricForm(window.Id, index, windows.Length, window.Quota, reporter)).ToArray();
+        {
+            var form = new TaskbarMetricForm(window.Id, index, windows.Length, window.Quota, reporter);
+            _formsById[window.Id] = form;
+            return form;
+        }).ToArray();
+
         foreach (var form in _forms)
         {
             form.FormClosed += (_, arguments) =>
@@ -169,12 +190,74 @@ internal sealed class TaskbarApplicationContext : ApplicationContext
                 Log.Information("任务栏窗口关闭 window={Window} reason={Reason}", form.WindowId, arguments.CloseReason);
                 RequestShutdown();
             };
-            form.Show();
         }
+
+        ApplyCurrentLayout("startup");
 
         _readyTimer = new System.Windows.Forms.Timer { Interval = 200 };
         _readyTimer.Tick += (_, _) => CheckReady();
         _readyTimer.Start();
+
+        _heartbeatTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+        _heartbeatTimer.Tick += (_, _) => _reporter.Write(new { type = "heartbeat", processId = Environment.ProcessId });
+        _heartbeatTimer.Start();
+    }
+
+    private void LoadInitialLayoutFromEnvironment(string[] allIds)
+    {
+        var raw = Environment.GetEnvironmentVariable("COLMON_WINDOW_LAYOUT");
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return;
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(raw);
+            ParseLayoutElement(document.RootElement, allIds);
+        }
+        catch (Exception exception)
+        {
+            Log.Warning(exception, "解析初始任务栏布局环境变量失败，使用默认布局");
+        }
+    }
+
+    private void ParseLayoutElement(JsonElement root, string[] allIds)
+    {
+        var known = new HashSet<string>(allIds, StringComparer.Ordinal);
+        if (root.TryGetProperty("order", out var orderElement) && orderElement.ValueKind == JsonValueKind.Array)
+        {
+            var nextOrder = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in orderElement.EnumerateArray())
+            {
+                var id = item.GetString();
+                if (!string.IsNullOrEmpty(id) && known.Contains(id) && seen.Add(id))
+                {
+                    nextOrder.Add(id);
+                }
+            }
+            foreach (var id in allIds)
+            {
+                if (seen.Add(id))
+                {
+                    nextOrder.Add(id);
+                }
+            }
+            _windowOrder = nextOrder.ToArray();
+        }
+        if (root.TryGetProperty("hidden", out var hiddenElement) && hiddenElement.ValueKind == JsonValueKind.Array)
+        {
+            var nextHidden = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in hiddenElement.EnumerateArray())
+            {
+                var id = item.GetString();
+                if (!string.IsNullOrEmpty(id) && known.Contains(id))
+                {
+                    nextHidden.Add(id);
+                }
+            }
+            _hiddenWindows = nextHidden;
+        }
     }
 
     public void ApplyState(JsonElement state)
@@ -182,9 +265,43 @@ internal sealed class TaskbarApplicationContext : ApplicationContext
         InvokeOnUiThread(() =>
         {
             var windowId = state.GetProperty("windowId").GetString();
-            var form = _forms.SingleOrDefault(item => item.WindowId == windowId);
-            form?.ApplyState(state);
+            if (windowId is not null && _formsById.TryGetValue(windowId, out var form))
+            {
+                form.ApplyState(state);
+            }
         });
+    }
+
+    public void ApplyLayout(JsonElement layout)
+    {
+        InvokeOnUiThread(() =>
+        {
+            ParseLayoutElement(layout, _formsById.Keys.ToArray());
+            ApplyCurrentLayout("layout-change");
+        });
+    }
+
+    private void ApplyCurrentLayout(string reason)
+    {
+        var visibleIds = _windowOrder.Where(id => !_hiddenWindows.Contains(id) && _formsById.ContainsKey(id)).ToArray();
+        var visibleCount = visibleIds.Length;
+        var indexById = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var index = 0; index < visibleIds.Length; index++)
+        {
+            indexById[visibleIds[index]] = index;
+        }
+
+        foreach (var form in _forms)
+        {
+            if (indexById.TryGetValue(form.WindowId, out var displayIndex))
+            {
+                form.ConfigureSlot(displayIndex, visibleCount, true, reason);
+            }
+            else
+            {
+                form.ConfigureSlot(0, visibleCount, false, reason);
+            }
+        }
     }
 
     public void RequestShutdown()
@@ -211,7 +328,8 @@ internal sealed class TaskbarApplicationContext : ApplicationContext
 
     private void CheckReady()
     {
-        if (_readySent || !_forms.All(form => form.Attached))
+        var visibleForms = _forms.Where(form => form.EnabledOnTaskbar).ToArray();
+        if (_readySent || !visibleForms.All(form => form.Attached))
         {
             return;
         }
@@ -222,20 +340,20 @@ internal sealed class TaskbarApplicationContext : ApplicationContext
         {
             type = "ready",
             processId = Environment.ProcessId,
-            windowCount = _forms.Length
+            windowCount = visibleForms.Length
         });
     }
 
     private void InvokeOnUiThread(Action action)
     {
-        if (_forms.Length == 0 || _forms[0].IsDisposed)
+        if (_invoker.IsDisposed || !_invoker.IsHandleCreated)
         {
             return;
         }
 
-        if (_forms[0].InvokeRequired)
+        if (_invoker.InvokeRequired)
         {
-            _forms[0].BeginInvoke(action);
+            _invoker.BeginInvoke(action);
             return;
         }
 
@@ -246,6 +364,7 @@ internal sealed class TaskbarApplicationContext : ApplicationContext
     {
         Log.Information("开始关闭任务栏窗口");
         _readyTimer.Stop();
+        _heartbeatTimer.Stop();
         foreach (var form in _forms)
         {
             if (!form.IsDisposed)
@@ -262,6 +381,8 @@ internal sealed class TaskbarApplicationContext : ApplicationContext
         if (disposing)
         {
             _readyTimer.Dispose();
+            _heartbeatTimer.Dispose();
+            _invoker.Dispose();
         }
 
         base.Dispose(disposing);
@@ -279,8 +400,9 @@ internal sealed class TaskbarMetricForm : Form
     private const int WmDpiChanged = 0x02E0;
 
     private readonly HostReporter _reporter;
-    private readonly int _slotIndex;
-    private readonly int _slotCount;
+    private int _slotIndex;
+    private int _slotCount;
+    private bool _enabledOnTaskbar = true;
     private readonly bool _quota;
     private readonly TaskbarDisplayControl _view;
     private readonly System.Windows.Forms.Timer _recoveryTimer;
@@ -301,7 +423,13 @@ internal sealed class TaskbarMetricForm : Form
             Dock = DockStyle.Fill
         };
         _recoveryTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-        _recoveryTimer.Tick += (_, _) => AttachAndPlace("recovery-timer");
+        _recoveryTimer.Tick += (_, _) =>
+        {
+            if (_enabledOnTaskbar)
+            {
+                AttachAndPlace("recovery-timer");
+            }
+        };
         _taskbarCreatedMessage = NativeMethods.RegisterWindowMessage("TaskbarCreated");
 
         FormBorderStyle = FormBorderStyle.None;
@@ -321,6 +449,38 @@ internal sealed class TaskbarMetricForm : Form
 
     public string WindowId { get; }
     public bool Attached => _attached;
+    public bool EnabledOnTaskbar => _enabledOnTaskbar;
+
+    public void ConfigureSlot(int slotIndex, int slotCount, bool enabledOnTaskbar, string reason)
+    {
+        _slotIndex = slotIndex;
+        _slotCount = Math.Max(1, slotCount);
+        _enabledOnTaskbar = enabledOnTaskbar;
+        if (!_enabledOnTaskbar)
+        {
+            _attached = false;
+            if (Visible)
+            {
+                Hide();
+            }
+            _reporter.Write(new
+            {
+                type = "window",
+                windowId = WindowId,
+                attached = false,
+                processId = Environment.ProcessId,
+                visible = false,
+                placement = new { reason, hidden = true }
+            });
+            return;
+        }
+
+        if (!Visible)
+        {
+            Show();
+        }
+        AttachAndPlace(reason);
+    }
 
     protected override bool ShowWithoutActivation => true;
 
@@ -344,13 +504,16 @@ internal sealed class TaskbarMetricForm : Form
     public void ApplyState(JsonElement state)
     {
         _view.ApplyState(state);
-        AttachAndPlace("data-change");
+        if (_enabledOnTaskbar)
+        {
+            AttachAndPlace("data-change");
+        }
     }
 
     private void AttachAndPlace(string reason)
     {
         using var operation = NativeDiagnostics.Begin($"AttachAndPlace:{WindowId}:{reason}");
-        if (!IsHandleCreated)
+        if (!_enabledOnTaskbar || !IsHandleCreated)
         {
             return;
         }
@@ -404,7 +567,7 @@ internal sealed class TaskbarMetricForm : Form
             groupWidth,
             gap,
             occupied.Select(window => window.Rectangle));
-        var x = groupLeft + (_slotCount - 1 - _slotIndex) * (width + gap);
+        var x = groupLeft + _slotIndex * (width + gap);
         var y = Math.Clamp((taskbarRect.Height - height) / 2, 0, Math.Max(0, taskbarRect.Height - height));
         operation.Stage = $"MoveWindow:{WindowId}";
         if (!NativeMethods.MoveWindow(Handle, x, y, width, height, true))

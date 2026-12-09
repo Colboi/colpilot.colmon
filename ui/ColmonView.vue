@@ -1,5 +1,5 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import './style.css'
 
@@ -24,11 +24,24 @@ const refreshIntervalMessageTone = ref('success')
 const authActionBusy = ref(false)
 const authMessage = ref('')
 const authMessageTone = ref('success')
+const layoutSaving = ref(false)
+const layoutMessage = ref('')
+const layoutMessageTone = ref('success')
+const draggingId = ref(null)
+const dragOverId = ref(null)
 let colmonStatusTimer = null
 
+const windows = computed(() => colmonStatus.value?.windows ?? [])
+
 async function loadColmonStatus() {
+  if (draggingId.value || layoutSaving.value) {
+    return
+  }
   try {
     const nextStatus = await props.requestBackend('/api/plugins/colmon/status')
+    if (draggingId.value || layoutSaving.value) {
+      return
+    }
     colmonStatus.value = nextStatus
     if (!refreshIntervalDirty.value && !refreshIntervalSaving.value) {
       refreshIntervalInput.value = nextStatus.refresh_interval_seconds
@@ -65,6 +78,115 @@ async function saveRefreshInterval() {
   } finally {
     refreshIntervalSaving.value = false
   }
+}
+
+async function persistWindowLayout(nextOrder, nextHidden, feedbackText) {
+  layoutSaving.value = true
+  layoutMessage.value = ''
+  try {
+    const nextStatus = await props.requestBackend('/api/plugins/colmon/settings', {
+      method: 'POST',
+      body: JSON.stringify({
+        window_order: nextOrder,
+        hidden_windows: nextHidden,
+      }),
+    })
+    colmonStatus.value = nextStatus
+    layoutMessageTone.value = 'success'
+    layoutMessage.value = feedbackText
+  } catch (error) {
+    layoutMessageTone.value = 'error'
+    layoutMessage.value = error instanceof Error ? error.message : String(error)
+    await loadColmonStatus()
+  } finally {
+    layoutSaving.value = false
+  }
+}
+
+function onDragStart(windowId, event) {
+  draggingId.value = windowId
+  dragOverId.value = null
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', windowId)
+  }
+}
+
+function onDragOver(targetId, event) {
+  event.preventDefault()
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+  if (draggingId.value && draggingId.value !== targetId) {
+    dragOverId.value = targetId
+  }
+}
+
+function onDragLeave(targetId) {
+  if (dragOverId.value === targetId) {
+    dragOverId.value = null
+  }
+}
+
+async function onDrop(targetId, event) {
+  event.preventDefault()
+  const sourceId = draggingId.value || event.dataTransfer?.getData('text/plain')
+  draggingId.value = null
+  dragOverId.value = null
+  if (!sourceId || sourceId === targetId || !colmonStatus.value) {
+    return
+  }
+
+  const currentList = [...colmonStatus.value.windows]
+  const fromIndex = currentList.findIndex((item) => item.id === sourceId)
+  const toIndex = currentList.findIndex((item) => item.id === targetId)
+  if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) {
+    return
+  }
+
+  const [moved] = currentList.splice(fromIndex, 1)
+  currentList.splice(toIndex, 0, moved)
+
+  // 先在本地更新顺序，避免界面闪烁
+  colmonStatus.value = {
+    ...colmonStatus.value,
+    windows: currentList,
+  }
+  const nextOrder = currentList.map((item) => item.id)
+  const nextHidden = currentList
+    .filter((item) => !item.show_on_taskbar)
+    .map((item) => item.id)
+
+  await persistWindowLayout(nextOrder, nextHidden, '已更新任务栏顺序')
+}
+
+function onDragEnd() {
+  draggingId.value = null
+  dragOverId.value = null
+}
+
+async function toggleTaskbarVisibility(windowItem) {
+  if (!colmonStatus.value || layoutSaving.value) {
+    return
+  }
+  const nextShow = !windowItem.show_on_taskbar
+  const currentList = colmonStatus.value.windows.map((item) =>
+    item.id === windowItem.id ? { ...item, show_on_taskbar: nextShow } : item,
+  )
+  colmonStatus.value = {
+    ...colmonStatus.value,
+    windows: currentList,
+  }
+  const nextOrder = currentList.map((item) => item.id)
+  const nextHidden = currentList
+    .filter((item) => !item.show_on_taskbar)
+    .map((item) => item.id)
+
+  await persistWindowLayout(
+    nextOrder,
+    nextHidden,
+    nextShow ? `已在任务栏显示「${windowItem.title}」` : `已从任务栏隐藏「${windowItem.title}」`,
+  )
 }
 
 function runtimeLabel(status) {
@@ -164,6 +286,9 @@ onBeforeUnmount(() => {
       <div>
         <p class="eyebrow">TASKBAR MONITOR</p>
         <h3>任务栏窗口</h3>
+        <p class="colmon-order-hint">
+          拖拽列表项调整顺序，自上而下对应任务栏从左到右的排列顺序
+        </p>
       </div>
       <span
         class="colmon-runtime-pill"
@@ -177,18 +302,65 @@ onBeforeUnmount(() => {
       {{ colmonStatusError }}
     </div>
 
-    <div v-if="colmonStatus" class="colmon-window-grid">
-      <article v-for="window in colmonStatus.windows" :key="window.id" class="colmon-window-card">
-        <div class="colmon-window-heading">
-          <span>{{ window.title }}</span>
-          <strong :class="`is-${window.status}`">{{ windowStatusLabel(window.status) }}</strong>
+    <div v-if="colmonStatus" class="colmon-window-list">
+      <article
+        v-for="(windowItem, index) in windows"
+        :key="windowItem.id"
+        class="colmon-window-row"
+        :class="{
+          'is-hidden-taskbar': !windowItem.show_on_taskbar,
+          'is-dragging': draggingId === windowItem.id,
+          'is-drag-over': dragOverId === windowItem.id,
+        }"
+        draggable="true"
+        @dragstart="onDragStart(windowItem.id, $event)"
+        @dragover="onDragOver(windowItem.id, $event)"
+        @dragleave="onDragLeave(windowItem.id)"
+        @drop="onDrop(windowItem.id, $event)"
+        @dragend="onDragEnd"
+      >
+        <div class="colmon-drag-handle" title="按住拖拽调整顺序">
+          <span class="colmon-drag-dots" aria-hidden="true">⋮⋮</span>
+          <span class="colmon-row-index">{{ index + 1 }}</span>
         </div>
-        <div class="colmon-window-value">{{ window.value }}</div>
-        <p>{{ window.detail }}</p>
-        <small>
-          更新于 {{ formatUpdatedAt(window.updated_at) }} · {{ window.refresh_interval_seconds }} 秒
-        </small>
+
+        <div class="colmon-row-main">
+          <div class="colmon-window-heading">
+            <span class="colmon-row-title">{{ windowItem.title }}</span>
+            <strong :class="`is-${windowItem.status}`">{{ windowStatusLabel(windowItem.status) }}</strong>
+            <span v-if="!windowItem.show_on_taskbar" class="colmon-hidden-tag">已隐藏</span>
+          </div>
+          <p class="colmon-row-detail">{{ windowItem.detail }}</p>
+          <small class="colmon-row-meta">
+            更新于 {{ formatUpdatedAt(windowItem.updated_at) }} · 每 {{ windowItem.refresh_interval_seconds }} 秒刷新
+          </small>
+        </div>
+
+        <div class="colmon-row-value">{{ windowItem.value }}</div>
+
+        <label
+          class="colmon-taskbar-toggle"
+          @mousedown.stop
+          @click.stop
+        >
+          <input
+            type="checkbox"
+            :checked="windowItem.show_on_taskbar"
+            :disabled="layoutSaving"
+            @change="toggleTaskbarVisibility(windowItem)"
+          />
+          <span class="colmon-toggle-slider"></span>
+          <span class="colmon-toggle-label">任务栏</span>
+        </label>
       </article>
+    </div>
+
+    <div
+      v-if="layoutMessage"
+      class="colmon-message"
+      :class="`is-${layoutMessageTone}`"
+    >
+      {{ layoutMessage }}
     </div>
 
     <section v-if="colmonStatus?.gemini_auth" class="colmon-auth">
@@ -290,7 +462,7 @@ onBeforeUnmount(() => {
     <form class="colmon-settings" @submit.prevent="saveRefreshInterval">
       <div>
         <label for="colmon-refresh-interval">信息更新频率</label>
-        <span>所有任务栏窗口使用相同的更新间隔</span>
+        <span>所有监控项使用相同的更新间隔</span>
       </div>
       <div class="colmon-settings-control">
         <input
@@ -318,7 +490,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="colmonStatus" class="colmon-footnote">
-      colmon 插件管理 {{ colmonStatus.window_count }} 个任务栏窗口，插件进程和窗口由 Colpilot 统一管理。
+      colmon 插件管理 {{ colmonStatus.window_count }} 项监控，当前在任务栏显示 {{ colmonStatus.visible_window_count ?? colmonStatus.window_count }} 项。
     </div>
   </div>
 </template>

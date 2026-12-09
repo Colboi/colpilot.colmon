@@ -7,13 +7,19 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 20px;
-  margin-bottom: 18px;
+  margin-bottom: 16px;
 }
 
 .colmon-overview h3 {
-  margin: 4px 0 8px;
+  margin: 4px 0 6px;
   color: #f8fafc;
   font-size: 20px;
+}
+
+.colmon-order-hint {
+  margin: 0;
+  color: #94a3b8;
+  font-size: 11px;
 }
 
 .colmon-runtime-pill,
@@ -61,36 +67,93 @@
   background: #f87171;
 }
 
-.colmon-window-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
-  gap: 12px;
+.colmon-window-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-.colmon-window-card {
+.colmon-window-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
   min-width: 0;
-  padding: 16px;
+  padding: 13px 16px;
   border: 1px solid rgba(148, 163, 184, 0.14);
   border-radius: 14px;
   background: rgba(15, 23, 42, 0.58);
+  cursor: grab;
+  transition: border-color 140ms ease, background 140ms ease, opacity 140ms ease, transform 140ms ease;
 }
 
-.colmon-window-card:has(.is-ready) {
-  border-color: rgba(139, 92, 246, 0.32);
-  background: linear-gradient(135deg, rgba(76, 29, 149, 0.18), rgba(15, 23, 42, 0.58));
+.colmon-window-row:active {
+  cursor: grabbing;
+}
+
+.colmon-window-row:has(.is-ready) {
+  border-color: rgba(139, 92, 246, 0.3);
+  background: linear-gradient(135deg, rgba(76, 29, 149, 0.16), rgba(15, 23, 42, 0.58));
+}
+
+.colmon-window-row.is-hidden-taskbar {
+  opacity: 0.68;
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, 0.2);
+  background: rgba(15, 23, 42, 0.36);
+}
+
+.colmon-window-row.is-dragging {
+  opacity: 0.42;
+}
+
+.colmon-window-row.is-drag-over {
+  border-color: rgba(167, 139, 250, 0.85);
+  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.24);
+  transform: translateY(-1px);
+}
+
+.colmon-drag-handle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 24px;
+  color: #64748b;
+  user-select: none;
+}
+
+.colmon-drag-dots {
+  font-size: 14px;
+  line-height: 1;
+  letter-spacing: -1px;
+}
+
+.colmon-row-index {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.colmon-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .colmon-window-heading {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  color: #cbd5e1;
-  font-size: 12px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.colmon-row-title {
+  color: #f1f5f9;
+  font-size: 13px;
+  font-weight: 700;
 }
 
 .colmon-window-heading strong {
-  padding: 4px 7px;
+  padding: 2px 7px;
   font-size: 10px;
 }
 
@@ -110,30 +173,101 @@
   color: #fca5a5;
 }
 
-.colmon-window-value {
-  margin: 22px 0 8px;
+.colmon-hidden-tag {
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  color: #94a3b8;
+  background: rgba(51, 65, 85, 0.45);
+  font-size: 10px;
+}
+
+.colmon-row-detail {
+  margin: 5px 0 3px;
   overflow: hidden;
-  color: #f8fafc;
-  font-size: 26px;
-  font-variant-numeric: tabular-nums;
-  font-weight: 750;
+  color: #94a3b8;
+  font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.colmon-window-card p {
-  min-height: 18px;
-  margin: 0 0 12px;
-  color: #94a3b8;
-  font-size: 11px;
-}
-
-.colmon-window-card small {
+.colmon-row-meta {
   display: block;
   overflow: hidden;
   color: #64748b;
   font-size: 10px;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.colmon-row-value {
+  flex: 0 0 auto;
+  min-width: 92px;
+  color: #f8fafc;
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 750;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.colmon-taskbar-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding-left: 12px;
+  border-left: 1px solid rgba(148, 163, 184, 0.14);
+  cursor: pointer;
+  user-select: none;
+}
+
+.colmon-taskbar-toggle input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.colmon-toggle-slider {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background: rgba(71, 85, 105, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  transition: background 160ms ease, border-color 160ms ease;
+}
+
+.colmon-toggle-slider::after {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #e2e8f0;
+  transition: transform 160ms ease;
+  content: '';
+}
+
+.colmon-taskbar-toggle input:checked + .colmon-toggle-slider {
+  background: rgba(124, 58, 237, 0.85);
+  border-color: rgba(167, 139, 250, 0.65);
+}
+
+.colmon-taskbar-toggle input:checked + .colmon-toggle-slider::after {
+  transform: translateX(15px);
+}
+
+.colmon-taskbar-toggle input:disabled + .colmon-toggle-slider {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.colmon-toggle-label {
+  color: #cbd5e1;
+  font-size: 11px;
   white-space: nowrap;
 }
 
@@ -319,4 +453,20 @@
   margin-top: 12px;
   color: #64748b;
   font-size: 10px;
+}
+
+@media (max-width: 720px) {
+  .colmon-window-row {
+    flex-wrap: wrap;
+  }
+
+  .colmon-row-value {
+    min-width: auto;
+    font-size: 17px;
+  }
+
+  .colmon-taskbar-toggle {
+    padding-left: 0;
+    border-left: none;
+  }
 }

@@ -7,13 +7,15 @@ from typing import Any
 
 from . import PLUGIN_ID
 from .gemini_quota import GeminiOAuthManager
-from .native_host import TaskbarWindowController, WINDOW_DEFINITIONS
+from .native_host import DEFAULT_WINDOW_ORDER, TaskbarWindowController, WINDOW_DEFINITIONS
 
 
 MIN_REFRESH_INTERVAL_SECONDS = 10
 MAX_REFRESH_INTERVAL_SECONDS = 3600
 DEFAULT_REFRESH_INTERVAL_SECONDS = 60
 WINDOWS = WINDOW_DEFINITIONS
+WINDOWS_BY_ID = {definition['id']: definition for definition in WINDOWS}
+SUPPORTED_SETTING_KEYS = {'refresh_interval_seconds', 'window_order', 'hidden_windows'}
 
 
 class ColmonPlugin:
@@ -60,8 +62,7 @@ class ColmonPlugin:
             return controller.runtime_status()
 
     def update_settings(self, settings: dict[str, object], enabled: bool) -> None:
-        supported_keys = {'refresh_interval_seconds'}
-        unknown_keys = sorted(set(settings) - supported_keys)
+        unknown_keys = sorted(set(settings) - SUPPORTED_SETTING_KEYS)
         if unknown_keys:
             raise ValueError(f'unsupported settings: {", ".join(unknown_keys)}')
         if not settings:
@@ -69,28 +70,52 @@ class ColmonPlugin:
 
         with self.lock:
             current = self._read_settings_locked()
-            updated = dict(current)
+            updated = {
+                'refresh_interval_seconds': current['refresh_interval_seconds'],
+                'window_order': list(current['window_order']),
+                'hidden_windows': list(current['hidden_windows']),
+            }
             if 'refresh_interval_seconds' in settings:
                 updated['refresh_interval_seconds'] = self._validate_refresh_interval(
                     settings['refresh_interval_seconds']
                 )
+            if 'window_order' in settings:
+                updated['window_order'] = self._validate_window_order(settings['window_order'])
+            if 'hidden_windows' in settings:
+                updated['hidden_windows'] = self._validate_hidden_windows(settings['hidden_windows'])
             if updated == current:
                 return
 
+            refresh_changed = (
+                updated['refresh_interval_seconds'] != current['refresh_interval_seconds']
+            )
             self._write_settings_locked(updated)
             self._prepare_runtime_locked()
-            self._stop_locked()
-            if enabled:
-                self._start_locked()
+            if refresh_changed:
+                self._stop_locked()
+                if enabled:
+                    self._start_locked()
+            elif self.controller is not None:
+                self.controller.update_layout(
+                    updated['window_order'],
+                    updated['hidden_windows'],
+                )
 
     def status(self, enabled: bool) -> dict[str, object]:
         with self.lock:
             settings = self._read_settings_locked()
             refresh_interval_seconds = settings['refresh_interval_seconds']
+            window_order = list(settings['window_order'])
+            hidden_windows = set(settings['hidden_windows'])
             runtime = self.runtime_status()
             controller = self.controller
             process_id = controller.helper_pid if controller is not None else None
 
+        ordered_definitions = [
+            WINDOWS_BY_ID[window_id]
+            for window_id in window_order
+            if window_id in WINDOWS_BY_ID
+        ]
         return {
             'runtime': runtime,
             'windows': [
@@ -101,10 +126,16 @@ class ColmonPlugin:
                     refresh_interval_seconds,
                     process_id,
                     controller,
+                    show_on_taskbar=definition['id'] not in hidden_windows,
                 )
-                for definition in WINDOWS
+                for definition in ordered_definitions
             ],
-            'window_count': len(WINDOWS),
+            'window_count': len(ordered_definitions),
+            'visible_window_count': sum(
+                1 for definition in ordered_definitions if definition['id'] not in hidden_windows
+            ),
+            'window_order': window_order,
+            'hidden_windows': sorted(hidden_windows),
             'managed_in_process': False,
             'managed_by_plugin': True,
             'refresh_interval_seconds': refresh_interval_seconds,
@@ -154,6 +185,8 @@ class ColmonPlugin:
             refresh_interval_seconds=settings['refresh_interval_seconds'],
             process_registry=self.process_registry,
             gemini_auth=self.gemini_auth,
+            window_order=settings['window_order'],
+            hidden_windows=settings['hidden_windows'],
         )
         controller.start()
         self.controller = controller
@@ -165,11 +198,17 @@ class ColmonPlugin:
         self.controller = None
         controller.stop()
 
-    def _read_settings_locked(self) -> dict[str, int]:
+    def _read_settings_locked(self) -> dict[str, Any]:
         data = self.config_store.read_section(self.plugin_id)
-        unknown_keys = sorted(set(data) - {'refresh_interval_seconds'})
+        unknown_keys = sorted(set(data) - SUPPORTED_SETTING_KEYS)
         if unknown_keys:
             raise ValueError(f'unsupported saved settings: {", ".join(unknown_keys)}')
+        raw_order = data.get('window_order', '')
+        order_items = [item.strip() for item in raw_order.split(',') if item.strip()] if raw_order else []
+        window_order = self._normalize_window_order(order_items)
+        raw_hidden = data.get('hidden_windows', '')
+        hidden_items = [item.strip() for item in raw_hidden.split(',') if item.strip()] if raw_hidden else []
+        hidden_windows = sorted({item for item in hidden_items if item in WINDOWS_BY_ID})
         return {
             'refresh_interval_seconds': self._validate_refresh_interval(
                 self._parse_integer(
@@ -178,14 +217,54 @@ class ColmonPlugin:
                         str(DEFAULT_REFRESH_INTERVAL_SECONDS),
                     )
                 )
-            )
+            ),
+            'window_order': window_order,
+            'hidden_windows': hidden_windows,
         }
 
-    def _write_settings_locked(self, settings: dict[str, int]) -> None:
+    def _write_settings_locked(self, settings: dict[str, Any]) -> None:
         self.config_store.update_section(
             self.plugin_id,
-            settings,
+            {
+                'refresh_interval_seconds': settings['refresh_interval_seconds'],
+                'window_order': ','.join(settings['window_order']),
+                'hidden_windows': ','.join(settings['hidden_windows']),
+            },
         )
+
+    @staticmethod
+    def _normalize_window_order(items: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            if item in WINDOWS_BY_ID and item not in seen:
+                seen.add(item)
+                normalized.append(item)
+        for item in DEFAULT_WINDOW_ORDER:
+            if item in WINDOWS_BY_ID and item not in seen:
+                seen.add(item)
+                normalized.append(item)
+        return normalized
+
+    @classmethod
+    def _validate_window_order(cls, value: object) -> list[str]:
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError('window_order 必须是窗口标识列表')
+        cleaned = [item.strip() for item in value if item.strip()]
+        unknown = sorted(set(cleaned) - set(WINDOWS_BY_ID))
+        if unknown:
+            raise ValueError(f'window_order 包含未知窗口：{", ".join(unknown)}')
+        return cls._normalize_window_order(cleaned)
+
+    @staticmethod
+    def _validate_hidden_windows(value: object) -> list[str]:
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError('hidden_windows 必须是窗口标识列表')
+        cleaned = [item.strip() for item in value if item.strip()]
+        unknown = sorted(set(cleaned) - set(WINDOWS_BY_ID))
+        if unknown:
+            raise ValueError(f'hidden_windows 包含未知窗口：{", ".join(unknown)}')
+        return sorted(set(cleaned))
 
     def _migrate_legacy_settings(self) -> None:
         self.config_store.migrate_json_section(
@@ -206,6 +285,8 @@ class ColmonPlugin:
         refresh_interval_seconds: int,
         process_id: int | None,
         controller: TaskbarWindowController | None,
+        *,
+        show_on_taskbar: bool = True,
     ) -> dict[str, object]:
         base = {
             'id': definition['id'],
@@ -218,6 +299,7 @@ class ColmonPlugin:
             'refresh_interval_seconds': refresh_interval_seconds,
             'display': None,
             'attached': False,
+            'show_on_taskbar': show_on_taskbar,
             'process_id': process_id,
         }
         if not enabled:
@@ -259,7 +341,7 @@ class ColmonPlugin:
         elif state_status != 'ready':
             status = 'waiting'
             detail = str(state.get('detail') or '等待任务栏数据')
-        elif not attached:
+        elif show_on_taskbar and not attached:
             status = 'error'
             detail = '任务栏窗口没有正确附着'
         elif stale:
